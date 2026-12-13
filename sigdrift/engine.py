@@ -24,6 +24,15 @@ def decode64(value):
         raise ValueError('Noncanonical base64')
     return decoded
 
+def pairs(items, limit):
+    if not isinstance(items, list) or len(items) > limit:
+        raise ValueError('Expected bounded pair list')
+    for pair in items:
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise ValueError('Expected two-element array')
+        yield pair
+
+
 def component_values(request):
     values = {}
     for name, value in request['derived'].items():
@@ -31,11 +40,11 @@ def component_values(request):
             raise ValueError('Unsupported derived component: ' + name)
         values[name] = ascii_text(value)
     headers = {}
-    for name, value in request['headers']:
+    for name, value in pairs(request['headers'], 256):
         name = ascii_text(name).lower()
-        if not FIELD.fullmatch(name):
+        if len(name) > 128 or not FIELD.fullmatch(name):
             raise ValueError('Invalid header name')
-        if not isinstance(value, str):
+        if not isinstance(value, str) or len(value) > 16384:
             raise ValueError('Invalid header value')
         value = value.strip(' \t')
         headers.setdefault(name, []).append(ascii_text(value))
@@ -46,7 +55,9 @@ def build_base(case):
     values = component_values(case['request'])
     sig = case['signature']
     components = sig['components']
-    if not isinstance(components, list) or len(set(components)) != len(components):
+    if (not isinstance(components, list) or not 1 <= len(components) <= 256
+            or not all(isinstance(c, str) for c in components)
+            or len(set(components)) != len(components)):
         raise ValueError('Invalid or duplicate components')
     lines = []
     for name in components:
@@ -55,7 +66,7 @@ def build_base(case):
         lines.append(quoted(name) + ': ' + values[name])
     params = '(' + ' '.join(quoted(name) for name in components) + ')'
     seen = set()
-    for name, value in sig['parameters']:
+    for name, value in pairs(sig['parameters'], 6):
         if name in seen:
             raise ValueError('Duplicate signature parameter')
         seen.add(name)
@@ -74,6 +85,8 @@ def build_base(case):
     return '\n'.join(lines).encode('ascii')
 
 def verify(case, key):
+    if not isinstance(key, bytes) or not 32 <= len(key) <= 4096:
+        raise ValueError('Invalid HMAC key length')
     base = build_base(case)
     signature = decode64(case['signature']['value_b64'])
     valid = hmac.compare_digest(hmac.digest(key, base, 'sha256'), signature)
