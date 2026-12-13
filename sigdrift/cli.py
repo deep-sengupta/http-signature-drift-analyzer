@@ -8,31 +8,15 @@ import sys
 import tempfile
 from pathlib import Path
 
-from .engine import ascii_text, component_values, decode64, digest_status, verify
+from .engine import ascii_text, component_values, digest_status, verify
+from .validation import check_wire_shape, load_case, load_object, read_key, validate_policy, write_private
 from .lab import LAB_KEY, RFC_KEY, examples, rfc_example
 
 __version__ = '1.0'
 
-def unique_object(pairs):
-    result = {}
-    for name, value in pairs:
-        if name in result:
-            raise ValueError('Duplicate JSON property: ' + name)
-        result[name] = value
-    return result
-
-def load_case(path):
-    with open(path, encoding='utf-8') as stream:
-        case = json.load(stream, object_pairs_hook=unique_object)
-    if not isinstance(case, dict) or type(case.get('schema_version')) is not int or case['schema_version'] != 1:
-        raise ValueError('Expected schema_version 1')
-    return case
-
 def write_json(path, obj):
-    path = Path(path)
-    with path.open('x', encoding='utf-8') as stream:
-        json.dump(obj, stream, indent=2, ensure_ascii=True)
-        stream.write('\n')
+    write_private(path, (json.dumps(obj, indent=2, ensure_ascii=True) + '\n').encode('ascii'))
+
 
 class GoEngine:
     def __init__(self, directory):
@@ -44,25 +28,32 @@ class GoEngine:
         env = {**os.environ, 'GOPROXY': 'off', 'GOSUMDB': 'off', 'GOTOOLCHAIN': 'local', 'CGO_ENABLED': '0'}
         result = subprocess.run([go, 'build', '-o', str(self.binary), str(source)], capture_output=True, text=True, timeout=120, env=env)
         if result.returncode:
-            raise RuntimeError('Go engine build failed: ' + result.stderr.strip())
+            raise RuntimeError('Go engine build failed')
 
     def verify(self, case, key):
-        payload = {name: case[name] for name in ('request', 'signature')}
+        # Send only the exact fields of the supported Go wire schema.
+        payload = {
+            'request': {k: case['request'][k] for k in ('derived', 'headers')},
+            'signature': {k: case['signature'][k] for k in ('components', 'parameters', 'value_b64')},
+        }
         payload['key_b64'] = base64.b64encode(key).decode('ascii')
         result = subprocess.run([str(self.binary)], input=json.dumps(payload), capture_output=True, text=True, timeout=10)
         if result.returncode:
-            return {'error': result.stderr.strip() or 'Go engine failed'}
+            return {'error': 'Go verification failed'}
         return json.loads(result.stdout)
 
 def checked_verify(case, key):
     try:
         return verify(case, key)
-    except (ValueError, TypeError, KeyError, AttributeError) as exc:
-        return {'error': str(exc)}
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return {'error': 'Invalid signature input'}
 
-def audit(case, key, go):
+def audit(case, key, go, *, external=False, trusted_policy=None):
     if not isinstance(case.get('id'), str):
         raise ValueError('Case id must be a string')
+    policy = trusted_policy if trusted_policy is not None else case.get('policy', {})
+    validate_policy(policy)
+    check_wire_shape(case)
     py = checked_verify(case, key)
     other = go.verify(case, key) if go else None
     engines = {'python': py}
@@ -84,7 +75,6 @@ def audit(case, key, go):
         return {'id': case['id'], 'engines': engines, 'status': 'rejected', 'findings': findings}
     values = component_values(case['request'])
     covered = set(case['signature']['components'])
-    policy = case.get('policy', {})
     required = policy.get('required_components', [])
     app = case.get('application', {})
     if not isinstance(required, list) or not isinstance(app, dict) or not all(isinstance(x, str) for x in required):
@@ -116,6 +106,17 @@ def audit(case, key, go):
     params = dict(case['signature']['parameters'])
     if 'expected_keyid' in policy and params.get('keyid') != policy['expected_keyid']:
         record('KEY_ID_MISMATCH', 'high', 'Signature key identifier does not match the configured policy.')
+    if external:
+        if trusted_policy is None:
+            record('UNTRUSTED_POLICY', 'warning', 'Supply --policy to evaluate independently of fixture policy.')
+        if trusted_policy is None or 'seen_nonces' not in trusted_policy:
+            record('REPLAY_NOT_EVALUATED', 'warning', 'No trusted nonce history supplied.')
+        elif not params.get('nonce'):
+            record('MISSING_NONCE', 'high', 'Replay check requires a signed nonce.')
+        elif params['nonce'] in trusted_policy['seen_nonces']:
+            record('REPEATED_NONCE', 'high', 'Signed nonce appears in supplied history.')
+        if 'expires' not in params and 'max_age_seconds' not in policy:
+            record('NO_FRESHNESS_BOUND', 'warning', 'No expiration or maximum age supplied.')
     now = policy.get('evaluation_time')
     created = params.get('created')
     expires = params.get('expires')
@@ -163,36 +164,59 @@ def main(argv=None):
     lab.add_argument('--export', type=Path, help='Export synthetic fixtures and their public keys to a new directory')
     check = sub.add_parser('audit', help='Audit one locally supplied normalized request fixture')
     check.add_argument('case', type=Path)
-    check.add_argument('--key-file', required=True, type=Path, help='Raw HMAC key bytes; never included in output')
+    check.add_argument('--policy', type=Path, help='Trusted JSON policy replacing fixture policy. '
+                       'Optional seen_nonces is a read-only array of prior nonces for this key. '
+                       'Supply evaluation_time and max_age_seconds for historical age checks.')
+    check.add_argument('--key-file', required=True, type=Path, help='32-4096 raw HMAC key bytes, owner-only on POSIX')
     for command in (lab, check):
         command.add_argument('--python-only', action='store_true')
         command.add_argument('--json', action='store_true')
         command.add_argument('--output', type=Path, help='Write a new JSON report')
     args = parser.parse_args(argv)
     try:
+        policy = None
         if args.command == 'lab':
             cases = [(case, LAB_KEY) for case in examples()] + [(rfc_example(), RFC_KEY)]
             if args.export:
-                args.export.mkdir(parents=True, exist_ok=False)
+                args.export.mkdir(mode=0o700, parents=True, exist_ok=False)
                 for case, key in cases:
                     write_json(args.export / (case['id'] + '.json'), case)
-                (args.export / 'lab.key').write_bytes(LAB_KEY)
-                (args.export / 'rfc.key').write_bytes(RFC_KEY)
+                write_private(args.export / 'lab.key', LAB_KEY)
+                write_private(args.export / 'rfc.key', RFC_KEY)
         else:
-            key = args.key_file.read_bytes()
-            if not key:
-                raise ValueError('Key file is empty')
+            key = read_key(args.key_file)
+            if args.policy is not None:
+                policy = load_object(args.policy, 1024 * 1024)
+                validate_policy(policy)
             cases = [(load_case(args.case), key)]
         with tempfile.TemporaryDirectory(prefix='sigdrift-') as directory:
             go = None if args.python_only else GoEngine(directory)
-            results = [audit(case, key, go) for case, key in cases]
+            results = [audit(case, key, go, external=args.command == 'audit', trusted_policy=policy)
+                       for case, key in cases]
+        if args.command == 'audit':
+            # External labels and field names may contain private or terminal data.
+            for result in results:
+                result['id'] = 'external'
+                result.pop('covered_components', None)
+                for finding in result['findings']:
+                    if 'component' in finding and (policy is None or finding['component'] not in policy.get('required_components', [])):
+                        finding.pop('component')
         emit(results, args.output, args.json)
         if args.command == 'audit':
             return {'clear': 0, 'review': 1, 'rejected': 1, 'inconclusive': 2}[results[0]['status']]
         expected = ['clear', 'review', 'review', 'rejected', 'review', 'review']
         return 0 if [r['status'] for r in results] == expected and all('ENGINE_DISAGREEMENT' not in [f['code'] for f in r['findings']] for r in results) else 1
-    except (ValueError, KeyError, TypeError, OSError, AttributeError, RuntimeError, subprocess.SubprocessError) as exc:
-        print('sigdrift: ' + str(exc), file=sys.stderr)
+    except PermissionError:
+        print('sigdrift: permission denied. Check file access and owner-only key permissions.', file=sys.stderr)
+        return 2
+    except FileExistsError:
+        print('sigdrift: output already exists', file=sys.stderr)
+        return 2
+    except (RuntimeError, subprocess.SubprocessError):
+        print('sigdrift: verification engine failed. Check local Go installation.', file=sys.stderr)
+        return 2
+    except (ValueError, KeyError, TypeError, OSError, AttributeError, OverflowError):
+        print('sigdrift: check input format, file limits, policy and key length (32-4096 bytes)', file=sys.stderr)
         return 2
 
 if __name__ == '__main__':
