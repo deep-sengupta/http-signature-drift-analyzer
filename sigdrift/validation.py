@@ -51,7 +51,6 @@ def invalid_number(_):
 
 def load_object(path, limit):
     text = read_file(path, limit).decode('utf-8')
-    # Bound nesting and container sizes before materializing the JSON tree.
     quoted = escaped = False
     depth = tokens = 0
     for char in text:
@@ -127,11 +126,14 @@ def check_wire_shape(case):
     if not isinstance(request['derived'], dict):
         raise ValueError('Expected derived component map')
     for name, value in pairs(request['headers'], 256):
-        if not isinstance(name, str) or not isinstance(value, str) or len(value) > 16384:
+        if not isinstance(name, str) or len(name) > 128 or not isinstance(value, str) or len(value) > 16384:
             raise ValueError('Invalid header')
+        ascii_text(name)
     components = signature['components']
     if not isinstance(components, list) or not 1 <= len(components) <= 256:
         raise ValueError('Invalid component list')
+    for name in components:
+        component(name)
     for name, _ in pairs(signature['parameters'], 6):
         if not isinstance(name, str):
             raise ValueError('Invalid parameter name')

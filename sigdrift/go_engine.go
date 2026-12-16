@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 type Request struct {
@@ -54,6 +55,9 @@ func decode(s string) ([]byte, error) {
 }
 
 func build(in Input) (string, error) {
+	if len(in.Request.Headers) > 256 || len(in.Signature.Components) < 1 || len(in.Signature.Components) > 256 || len(in.Signature.Parameters) > 6 {
+		return "", errors.New("invalid profile limits")
+	}
 	allowed := map[string]bool{"@method": true, "@authority": true, "@scheme": true, "@path": true, "@query": true, "@target-uri": true, "@request-target": true}
 	values := map[string]string{}
 	for k, v := range in.Request.Derived {
@@ -63,8 +67,9 @@ func build(in Input) (string, error) {
 		values[k] = v
 	}
 	field := regexp.MustCompile("^[a-z0-9!#$%&'*+.^_`|~-]+$")
+	headers := map[string][]string{}
 	for _, pair := range in.Request.Headers {
-		if len(pair) != 2 {
+		if len(pair) != 2 || len(pair[0]) > 128 || !printable(pair[0]) || utf8.RuneCountInString(pair[1]) > 16384 {
 			return "", errors.New("invalid header pair")
 		}
 		k := strings.ToLower(pair[0])
@@ -72,11 +77,10 @@ func build(in Input) (string, error) {
 		if !field.MatchString(k) || !printable(v) {
 			return "", errors.New("invalid header")
 		}
-		if prev, exists := values[k]; exists {
-			values[k] = prev + ", " + v
-		} else {
-			values[k] = v
-		}
+		headers[k] = append(headers[k], v)
+	}
+	for k, parts := range headers {
+		values[k] = strings.Join(parts, ", ")
 	}
 	ids := []string{}
 	lines := []string{}
@@ -145,8 +149,8 @@ func run() error {
 		return err
 	}
 	key, err := decode(in.Key)
-	if err != nil {
-		return err
+	if err != nil || len(key) < 32 || len(key) > 4096 {
+		return errors.New("invalid HMAC key")
 	}
 	sig, err := decode(in.Signature.Value)
 	if err != nil {
@@ -155,12 +159,15 @@ func run() error {
 	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte(base))
 	hash := sha256.Sum256([]byte(base))
-	return json.NewEncoder(os.Stdout).Encode(map[string]any{"valid": hmac.Equal(mac.Sum(nil), sig), "base_sha256": hex.EncodeToString(hash[:])})
+	if err := json.NewEncoder(os.Stdout).Encode(map[string]any{"valid": hmac.Equal(mac.Sum(nil), sig), "base_sha256": hex.EncodeToString(hash[:])}); err != nil {
+		os.Exit(3)
+	}
+	return nil
 }
 
 func main() {
 	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, "INVALID_SIGNATURE_INPUT")
 		os.Exit(2)
 	}
 }

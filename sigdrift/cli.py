@@ -2,6 +2,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -18,35 +19,70 @@ def write_json(path, obj):
     write_private(path, (json.dumps(obj, indent=2, ensure_ascii=True) + '\n').encode('ascii'))
 
 
+class EngineError(RuntimeError):
+    pass
+
+
+def run_engine(command, *, timeout, **kwargs):
+    try:
+        return subprocess.run(command, capture_output=True, timeout=timeout, **kwargs)
+    except subprocess.TimeoutExpired as exc:
+        raise EngineError('ENGINE_TIMEOUT') from exc
+    except OSError as exc:
+        raise EngineError('ENGINE_LAUNCH_FAILED') from exc
+
+
+def engine_failure(code):
+    return {'error': 'Go verification unavailable', 'code': code}
+
+
 class GoEngine:
     def __init__(self, directory):
         go = shutil.which('go')
         if not go:
-            raise RuntimeError('Go is not installed; use --python-only for a single-engine audit')
+            raise EngineError('GO_NOT_FOUND')
         self.binary = Path(directory) / ('sigdrift-engine.exe' if os.name == 'nt' else 'sigdrift-engine')
         source = Path(__file__).with_name('go_engine.go')
         env = {**os.environ, 'GOPROXY': 'off', 'GOSUMDB': 'off', 'GOTOOLCHAIN': 'local', 'CGO_ENABLED': '0'}
-        result = subprocess.run([go, 'build', '-o', str(self.binary), str(source)], capture_output=True, text=True, timeout=120, env=env)
-        if result.returncode:
-            raise RuntimeError('Go engine build failed')
+        version = run_engine([go, 'version'], timeout=10, env=env)
+        match = re.match(rb'go version go([0-9]{1,3})[.]([0-9]{1,3})(?:[.]|rc|beta| |$)', version.stdout)
+        if version.returncode or not match:
+            raise EngineError('GO_INVALID_TOOLCHAIN')
+        if tuple(map(int, match.groups())) < (1, 18):
+            raise EngineError('GO_VERSION_UNSUPPORTED')
+        result = run_engine([go, 'build', '-o', str(self.binary), str(source)], timeout=120, env=env)
+        if result.returncode or not self.binary.is_file():
+            raise EngineError('ENGINE_BUILD_FAILED')
 
     def verify(self, case, key):
-        # Send only the exact fields of the supported Go wire schema.
         payload = {
             'request': {k: case['request'][k] for k in ('derived', 'headers')},
             'signature': {k: case['signature'][k] for k in ('components', 'parameters', 'value_b64')},
         }
         payload['key_b64'] = base64.b64encode(key).decode('ascii')
-        result = subprocess.run([str(self.binary)], input=json.dumps(payload), capture_output=True, text=True, timeout=10)
+        try:
+            result = run_engine([str(self.binary)], input=json.dumps(payload).encode('ascii'), timeout=10)
+        except EngineError as exc:
+            return engine_failure(str(exc))
+        if result.returncode == 2 and result.stderr.strip() == b'INVALID_SIGNATURE_INPUT':
+            return {'error': 'Invalid signature input', 'code': 'INVALID_SIGNATURE_INPUT'}
         if result.returncode:
-            return {'error': 'Go verification failed'}
-        return json.loads(result.stdout)
+            return engine_failure('ENGINE_EXECUTION_FAILED')
+        try:
+            outcome = json.loads(result.stdout)
+        except (ValueError, RecursionError):
+            return engine_failure('ENGINE_PROTOCOL_ERROR')
+        if (not isinstance(outcome, dict) or outcome.keys() != {'valid', 'base_sha256'}
+                or type(outcome['valid']) is not bool or not isinstance(outcome['base_sha256'], str)
+                or not re.fullmatch('[0-9a-f]{64}', outcome['base_sha256'])):
+            return engine_failure('ENGINE_PROTOCOL_ERROR')
+        return outcome
 
 def checked_verify(case, key):
     try:
         return verify(case, key)
     except (ValueError, TypeError, KeyError, AttributeError):
-        return {'error': 'Invalid signature input'}
+        return {'error': 'Invalid signature input', 'code': 'INVALID_SIGNATURE_INPUT'}
 
 def audit(case, key, go, *, external=False, trusted_policy=None):
     if not isinstance(case.get('id'), str):
@@ -65,6 +101,9 @@ def audit(case, key, go, *, external=False, trusted_policy=None):
         findings.append(finding)
     if other is not None:
         engines['go'] = other
+        if 'error' in other and other['code'] != 'INVALID_SIGNATURE_INPUT':
+            record(other['code'], 'error', 'Go engine did not return a verification result.')
+            return {'id': case['id'], 'engines': engines, 'status': 'inconclusive', 'findings': findings}
         if ('error' in py) != ('error' in other) or ('error' not in py and py != other):
             record('ENGINE_DISAGREEMENT', 'high', 'Independent engines disagree on verification or signature-base digest.')
     if 'error' in py or (other is not None and 'error' in other):
@@ -96,13 +135,21 @@ def audit(case, key, go, *, external=False, trusted_policy=None):
         elif values.get(name) != observed:
             record('SEMANTIC_DIFFERENCE', 'high', 'Application observation differs from the signed canonical value.', name)
     digest = digest_status(case['request'], values)
-    if digest == 'invalid':
+    digest_signed = 'content-digest' in covered
+    if digest == 'unsupported':
+        record('BODY_DIGEST_UNSUPPORTED', 'warning', 'The digest format or algorithm is outside the supported profile.')
+    elif digest == 'malformed':
+        record('MALFORMED_CONTENT_DIGEST', 'high', 'The content digest has invalid syntax, encoding or length.')
+    elif digest == 'not_observed' and digest_signed:
+        record('BODY_NOT_OBSERVED', 'warning', 'Body bytes were unavailable for comparison with the signed digest.')
+    elif digest == 'invalid':
         record('BODY_DIGEST_MISMATCH', 'high', 'The supplied content bytes do not match the declared digest.')
-    if policy.get('require_body_digest', False):
-        if 'content-digest' not in covered:
-            record('BODY_DIGEST_NOT_SIGNED', 'high', 'Policy requires a signed content-digest field.')
-        if digest != 'valid':
-            record('BODY_DIGEST_NOT_VALIDATED', 'warning', 'Required body digest was not successfully validated.')
+    required_digest = policy.get('require_body_digest', False)
+    if not digest_signed and (required_digest or 'content-digest' in values):
+        record('BODY_DIGEST_NOT_SIGNED', 'high' if required_digest else 'warning',
+               'The signature does not cover a content-digest field.')
+    if required_digest and digest != 'valid':
+        record('BODY_DIGEST_NOT_VALIDATED', 'warning', 'Required body digest was not successfully validated.')
     params = dict(case['signature']['parameters'])
     if 'expected_keyid' in policy and params.get('keyid') != policy['expected_keyid']:
         record('KEY_ID_MISMATCH', 'high', 'Signature key identifier does not match the configured policy.')
@@ -138,7 +185,23 @@ def audit(case, key, go, *, external=False, trusted_policy=None):
     elif 'max_age_seconds' in policy or created is not None or expires is not None:
         record('FRESHNESS_NOT_EVALUATED', 'warning', 'No explicit evaluation time supplied.')
     status = 'review' if findings else 'clear'
-    return {'id': case['id'], 'engines': engines, 'status': status, 'covered_components': sorted(covered), 'body_digest': digest, 'findings': findings}
+    return {'id': case['id'], 'engines': engines, 'status': status, 'covered_components': sorted(covered), 'body_digest': digest,
+            'body_integrity': {'observed': 'body_b64' in case['request'], 'digest_present': 'content-digest' in values,
+                               'digest_signed': digest_signed, 'authenticated': digest_signed and digest == 'valid'},
+            'findings': findings}
+
+def redact_external(result, case, policy):
+    result['id'] = 'external'
+    if 'covered_components' in result:
+        result['covered_count'] = len(result.pop('covered_components'))
+    aliases = {name: f'signed-{i}' for i, name in enumerate(case['signature']['components'], 1)}
+    for i, name in enumerate(case.get('application', {}), 1):
+        aliases.setdefault(name, f'observed-{i}')
+    for finding in result['findings']:
+        if 'component' in finding and (policy is None or finding['component'] not in policy.get('required_components', [])):
+            name = finding.pop('component')
+            finding['component_ref'] = aliases.get(name, 'policy-field')
+
 
 def emit(results, output, as_json):
     report = {'tool': 'SigDrift', 'version': __version__, 'profile': 'RFC 9421 HMAC-SHA256 normalized request subset', 'cases': results}
@@ -151,8 +214,12 @@ def emit(results, output, as_json):
             print(f"[{result['status'].upper()}] {result['id']}")
             for name, outcome in result['engines'].items():
                 print(f"  {name}: {('error: ' + outcome['error']) if 'error' in outcome else ('valid' if outcome['valid'] else 'invalid')}")
+            if 'body_integrity' in result:
+                integrity = result['body_integrity']
+                print(f"  body digest: {result['body_digest']} | signed: {integrity['digest_signed']} | authenticated: {integrity['authenticated']}")
             for item in result['findings']:
-                target = ' (' + item['component'] + ')' if 'component' in item else ''
+                label = item.get('component', item.get('component_ref'))
+                target = f' ({label})' if label else ''
                 print(f"  {item['severity'].upper()} {item['code']}{target}: {item['detail']}")
         print(f'Cases: {len(results)} | Findings: {sum(len(r["findings"]) for r in results)}')
 
@@ -194,13 +261,7 @@ def main(argv=None):
             results = [audit(case, key, go, external=args.command == 'audit', trusted_policy=policy)
                        for case, key in cases]
         if args.command == 'audit':
-            # External labels and field names may contain private or terminal data.
-            for result in results:
-                result['id'] = 'external'
-                result.pop('covered_components', None)
-                for finding in result['findings']:
-                    if 'component' in finding and (policy is None or finding['component'] not in policy.get('required_components', [])):
-                        finding.pop('component')
+            redact_external(results[0], cases[0][0], policy)
         emit(results, args.output, args.json)
         if args.command == 'audit':
             return {'clear': 0, 'review': 1, 'rejected': 1, 'inconclusive': 2}[results[0]['status']]
@@ -212,8 +273,12 @@ def main(argv=None):
     except FileExistsError:
         print('sigdrift: output already exists', file=sys.stderr)
         return 2
-    except (RuntimeError, subprocess.SubprocessError):
-        print('sigdrift: verification engine failed. Check local Go installation.', file=sys.stderr)
+    except EngineError as exc:
+        message = 'Check the Go 1.18+ toolchain or use --python-only.'
+        if args.json:
+            print(json.dumps({'error': {'code': str(exc), 'detail': message}}))
+        else:
+            print(f'sigdrift: {exc}. {message}', file=sys.stderr)
         return 2
     except (ValueError, KeyError, TypeError, OSError, AttributeError, OverflowError):
         print('sigdrift: check input format, file limits, policy and key length (32-4096 bytes)', file=sys.stderr)

@@ -99,8 +99,18 @@ def digest_status(request, values):
     digest = values.get('content-digest')
     if digest is None:
         return 'missing' if body else 'not_required_for_empty_body'
-    match = re.fullmatch(r'(sha-256|sha-512)=:([A-Za-z0-9+/]+={0,2}):', digest)
+    if ',' in digest or ';' in digest:
+        return 'unsupported'
+    match = re.fullmatch(r'([a-z*][a-z0-9_.*-]*)=:([^:]*):', digest)
     if not match:
+        return 'malformed'
+    if match[1] not in ('sha-256', 'sha-512'):
         return 'unsupported'
     expected = hashlib.new(match[1].replace('-', ''), body).digest()
-    return 'valid' if hmac.compare_digest(expected, decode64(match[2])) else 'invalid'
+    try:
+        supplied = decode64(match[2])
+    except ValueError:
+        return 'malformed'
+    if len(supplied) != len(expected):
+        return 'malformed'
+    return 'valid' if hmac.compare_digest(expected, supplied) else 'invalid'
